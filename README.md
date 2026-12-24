@@ -36,7 +36,8 @@ parameters, results and cleanup.
 ## API
 
 ```text
-V1: set, get, has, remove, clear
+V1: set, get, getMany, has, remove, clear
+V1 read lease: beginReadLease, endReadLease
 V2: setBiometric, getBiometric, hasBiometric, removeBiometric, clearBiometric
 V3: setSession, getSession, hasSession, removeSession, clearSession
 Session: configureSession, unlockSession, lockSession, sessionState

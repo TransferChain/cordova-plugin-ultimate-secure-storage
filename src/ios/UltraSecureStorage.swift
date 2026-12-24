@@ -3,12 +3,68 @@ import Cordova
 #endif
 
 import Foundation
+import CoreFoundation
 import Security
 import LocalAuthentication
 import UIKit
 
 @objc(UltraSecureStorage)
 class UltraSecureStorage: CDVPlugin {
+    // Optional guard around V1 writes. The host names its native authority with three
+    // config.xml preferences; without them the plugin works alone. A single one makes
+    // the guard mandatory, so an incomplete setup rejects writes instead of skipping it.
+    struct MutationGate {
+        enum Failure: Error { case unavailable }
+
+        let authority: Any?
+        let token: Any?
+        let context: Any?
+
+        func prepare() throws { _ = try adapter() }
+
+        func begin() throws -> NSObject? {
+            guard let owner = try adapter() else { return nil }
+            guard let box = owner.perform(NSSelectorFromString("begin"))?.takeUnretainedValue() as? NSObject,
+                  let name = token as? String,
+                  let expected = NSClassFromString(name),
+                  ObjectIdentifier(type(of: box)) == ObjectIdentifier(expected),
+                  box.responds(to: NSSelectorFromString("finish")) else { throw Failure.unavailable }
+            return box
+        }
+
+        func finish(_ box: NSObject?) throws {
+            guard let box else { return }
+            guard Self.boolean(box.perform(NSSelectorFromString("finish"))?.takeUnretainedValue()) else {
+                throw Failure.unavailable
+            }
+        }
+
+        func invalidate() throws {
+            guard let owner = try adapter() else { return }
+            guard Self.boolean(owner.perform(NSSelectorFromString("invalidate"))?.takeUnretainedValue()) else {
+                throw Failure.unavailable
+            }
+        }
+
+        private func adapter() throws -> NSObject.Type? {
+            guard authority != nil || token != nil || context != nil else { return nil }
+            guard let name = authority as? String,
+                  token is String,
+                  let value = context as? String,
+                  let owner = NSClassFromString(name) as? NSObject.Type,
+                  ["prepare:", "begin", "invalidate"].allSatisfy({ owner.responds(to: NSSelectorFromString($0)) }),
+                  Self.boolean(owner.perform(NSSelectorFromString("prepare:"), with: value)?.takeUnretainedValue()) else {
+                throw Failure.unavailable
+            }
+            return owner
+        }
+
+        private static func boolean(_ object: AnyObject?) -> Bool {
+            guard let value = object as? NSNumber,
+                  CFGetTypeID(value) == CFBooleanGetTypeID() else { return false }
+            return value.boolValue
+        }
+    }
 
     // Separate Keychain services isolate version-specific access policies.
     // V2 uses item access control; V3 uses application session checks.
@@ -28,6 +84,7 @@ class UltraSecureStorage: CDVPlugin {
     // notifications and main-queue biometric completion define the current access
     // path. Moving access to new queues requires revisiting synchronization; the
     // bool alone cannot coordinate arbitrary concurrent session transitions.
+    private var mutationGate = MutationGate(authority: nil, token: nil, context: nil)
     private var sessionUnlocked = false
     private var sessionLastActivity = ProcessInfo.processInfo.systemUptime
     private var sessionTimeoutMs: Double = 5 * 60 * 1000
@@ -35,6 +92,14 @@ class UltraSecureStorage: CDVPlugin {
     private var sessionGeneration = UUID()
 
     override func pluginInitialize() {
+        mutationGate = MutationGate(
+            authority: commandDelegate.settings["securestoragemutationauthority"],
+            token: commandDelegate.settings["securestoragemutationtoken"],
+            context: commandDelegate.settings["securestoragemutationcontext"]
+        )
+        // No lazy management-plugin ordering dependency: this prepares the one
+        // native main owner before the first secure-storage mutation.
+        try? mutationGate.prepare()
         lockSessionInternal()
 
         NotificationCenter.default.addObserver(
@@ -56,6 +121,8 @@ class UltraSecureStorage: CDVPlugin {
     @objc private func appDidEnterBackground() {
         if sessionLockOnBackground {
             lockSessionInternal()
+        } else {
+            try? mutationGate.invalidate()
         }
     }
 
@@ -70,6 +137,40 @@ class UltraSecureStorage: CDVPlugin {
         getKeychainItem(command, service: v1Service)
     }
 
+    @objc func getMany(_ command: CDVInvokedUrlCommand) {
+        guard command.arguments.count == 1,
+              let keys = command.argument(at: 0) as? [String],
+              (1...16).contains(keys.count), Set(keys).count == keys.count else {
+            sendError(command, code: "GET_FAILED", message: "Invalid batch keys.")
+            return
+        }
+        var values: [String] = []
+        defer { values.removeAll(keepingCapacity: false) }
+        do {
+            for key in keys { try validateKey(key) }
+            for key in keys {
+                var query = baseQuery(key: key, service: v1Service)
+                query[kSecReturnData as String] = true
+                query[kSecMatchLimit as String] = kSecMatchLimitOne
+                var result: CFTypeRef?
+                let status = SecItemCopyMatching(query as CFDictionary, &result)
+                guard status == errSecSuccess else { throw KeychainError.status(status) }
+                guard var data = result as? Data else { throw KeychainError.invalidData }
+                result = nil
+                defer { data.resetBytes(in: 0..<data.count) }
+                guard data.count <= maxValueBytes,
+                      let value = String(data: data, encoding: .utf8) else {
+                    throw KeychainError.invalidData
+                }
+                values.append(value)
+            }
+            let response = CDVPluginResult(status: CDVCommandStatus_OK, messageAs: values)
+            commandDelegate.send(response, callbackId: command.callbackId)
+        } catch {
+            sendCaughtError(command, code: "GET_FAILED", error: error)
+        }
+    }
+
     @objc func remove(_ command: CDVInvokedUrlCommand) {
         removeKeychainItem(command, service: v1Service)
     }
@@ -80,6 +181,20 @@ class UltraSecureStorage: CDVPlugin {
 
     @objc func has(_ command: CDVInvokedUrlCommand) {
         hasKeychainItem(command, service: v1Service)
+    }
+
+    // V1 read lease: Android serves repeated Keystore decrypts from a native memo
+    // while a lease is open. iOS has no memo and reads Keychain as before, so both
+    // actions are an explicit no-op answer. They must always answer: cordova-ios
+    // never calls back for a missing selector and the JS promise would hang.
+    // begin answers OK with no id, which the JS side treats as "no lease"; end
+    // answers OK. Neither touches Keychain, crypto or plugin state.
+    @objc func beginReadLease(_ command: CDVInvokedUrlCommand) {
+        sendSuccess(command)
+    }
+
+    @objc func endReadLease(_ command: CDVInvokedUrlCommand) {
+        sendSuccess(command)
     }
 
     // MARK: - V2 Biometric
@@ -131,15 +246,16 @@ class UltraSecureStorage: CDVPlugin {
 
         do {
             try validateKey(key)
-            let data = try validateAndEncodeValue(value)
+            var data = try validateAndEncodeValue(value)
             let prompt = promptOptions(command.argument(at: 2))
 
             authenticateBiometrics(prompt.reason) { [weak self] context, error in
+                defer { data.resetBytes(in: 0..<data.count) }
                 guard let self = self else { return }
 
                 if let error = error {
                     self.sendError(command, code: "BIOMETRIC_AUTH_ERROR",
-                                   message: error.localizedDescription)
+                                   message: self.biometricMessage(error))
                     return
                 }
 
@@ -170,7 +286,7 @@ class UltraSecureStorage: CDVPlugin {
             try validateKey(key)
             let prompt = promptOptions(command.argument(at: 1))
 
-            if !biometricItemExists(key) {
+            if try !biometricItemExists(key) {
                 sendError(command, code: "NOT_FOUND", message: "Key does not exists!")
                 return
             }
@@ -180,7 +296,7 @@ class UltraSecureStorage: CDVPlugin {
 
                 if let error = error {
                     self.sendError(command, code: "BIOMETRIC_AUTH_ERROR",
-                                   message: error.localizedDescription)
+                                   message: self.biometricMessage(error))
                     return
                 }
 
@@ -210,7 +326,7 @@ class UltraSecureStorage: CDVPlugin {
 
         do {
             try validateKey(key)
-            sendBool(command, value: biometricItemExists(key))
+            sendBool(command, value: try biometricItemExists(key))
         } catch {
             sendCaughtError(command, code: "BIOMETRIC_HAS_FAILED", error: error)
         }
@@ -266,7 +382,7 @@ class UltraSecureStorage: CDVPlugin {
             if let error = error {
                 self.lockSessionInternal()
                 self.sendError(command, code: "SESSION_UNLOCK_FAILED",
-                               message: error.localizedDescription)
+                               message: self.biometricMessage(error))
                 return
             }
 
@@ -351,6 +467,9 @@ class UltraSecureStorage: CDVPlugin {
     }
 
     private func lockSessionInternal() {
+        // Main V3 always locks even when persistent revocation fails; the
+        // authority poisons its kernel health lease so provider replies deny.
+        try? mutationGate.invalidate()
         sessionGeneration = UUID()
         sessionUnlocked = false
         sessionLastActivity = 0
@@ -443,24 +562,40 @@ class UltraSecureStorage: CDVPlugin {
 
     // Existence checks do not show a prompt. InteractionNotAllowed can indicate
     // a protected item exists; it does not mean an authorized read succeeded.
-    private func biometricItemExists(_ key: String) -> Bool {
+    func biometricItemExists(
+        _ key: String,
+        copyMatching: (CFDictionary) -> OSStatus = { SecItemCopyMatching($0, nil) }
+    ) throws -> Bool {
         var query = baseQuery(key: key, service: v2Service)
 
         query[kSecUseAuthenticationUI as String] =
             kSecUseAuthenticationUIFail
         query[kSecMatchLimit as String] = kSecMatchLimitOne
 
-        let status = SecItemCopyMatching(query as CFDictionary, nil)
-
-        return status == errSecSuccess || status == errSecInteractionNotAllowed
+        let status = copyMatching(query as CFDictionary)
+        switch status {
+        case errSecSuccess, errSecInteractionNotAllowed: return true
+        case errSecItemNotFound: return false
+        default: throw KeychainError.status(status)
+        }
     }
 
-    private func replaceBiometricItem(
+    func replaceBiometricItem(
         key: String,
         data: Data,
-        context: LAContext
+        context: LAContext,
+        update: (CFDictionary, CFDictionary) -> OSStatus = SecItemUpdate,
+        add: (CFDictionary) -> OSStatus = { SecItemAdd($0, nil) }
     ) throws {
-        SecItemDelete(baseQuery(key: key, service: v2Service) as CFDictionary)
+        var query = baseQuery(key: key, service: v2Service)
+        query[kSecUseAuthenticationContext as String] = context
+        // Preserve the existing ACL and value on failure. Never delete to upsert.
+        let attributes = [kSecValueData as String: data]
+        let updateStatus = update(query as CFDictionary, attributes as CFDictionary)
+        if updateStatus == errSecSuccess { return }
+        guard updateStatus == errSecItemNotFound else {
+            throw KeychainError.status(updateStatus)
+        }
 
         var cfError: Unmanaged<CFError>?
 
@@ -476,13 +611,11 @@ class UltraSecureStorage: CDVPlugin {
                             "Unable to create biometric Keychain access control."])
         }
 
-        var query = baseQuery(key: key, service: v2Service)
-
         query[kSecValueData as String] = data
         query[kSecAttrAccessControl as String] = access
         query[kSecUseAuthenticationContext as String] = context
 
-        let status = SecItemAdd(query as CFDictionary, nil)
+        let status = add(query as CFDictionary)
 
         guard status == errSecSuccess else {
             throw KeychainError.status(status)
@@ -503,10 +636,11 @@ class UltraSecureStorage: CDVPlugin {
             throw KeychainError.status(status)
         }
 
-        guard
-            let data = result as? Data,
-            let value = String(data: data, encoding: .utf8)
-        else {
+        guard var data = result as? Data else { throw KeychainError.invalidData }
+        result = nil
+        defer { data.resetBytes(in: 0..<data.count) }
+
+        guard let value = String(data: data, encoding: .utf8) else {
             throw KeychainError.invalidData
         }
 
@@ -531,7 +665,9 @@ class UltraSecureStorage: CDVPlugin {
 
         do {
             try validateKey(key)
-            let data = try validateAndEncodeValue(value)
+            var data = try validateAndEncodeValue(value)
+            defer { data.resetBytes(in: 0..<data.count) }
+            let mutation = service == v1Service ? try mutationGate.begin() : nil
 
             var query = baseQuery(key: key, service: service)
             let update: [String: Any] = [kSecValueData as String: data]
@@ -544,6 +680,7 @@ class UltraSecureStorage: CDVPlugin {
             )
 
             if updateStatus == errSecSuccess {
+                try mutationGate.finish(mutation)
                 sendSuccess(command)
                 return
             }
@@ -569,6 +706,7 @@ class UltraSecureStorage: CDVPlugin {
                 throw KeychainError.status(addStatus)
             }
 
+            try mutationGate.finish(mutation)
             sendSuccess(command)
         } catch {
             sendCaughtError(command, code: "SET_FAILED", error: error)
@@ -607,10 +745,11 @@ class UltraSecureStorage: CDVPlugin {
                 throw KeychainError.status(status)
             }
 
-            guard
-                let data = result as? Data,
-                let value = String(data: data, encoding: .utf8)
-            else {
+            guard var data = result as? Data else { throw KeychainError.invalidData }
+            result = nil
+            defer { data.resetBytes(in: 0..<data.count) }
+
+            guard let value = String(data: data, encoding: .utf8) else {
                 throw KeychainError.invalidData
             }
 
@@ -637,6 +776,7 @@ class UltraSecureStorage: CDVPlugin {
 
         do {
             try validateKey(key)
+            let mutation = service == v1Service ? try mutationGate.begin() : nil
             let status = SecItemDelete(
                 baseQuery(key: key, service: service) as CFDictionary
             )
@@ -645,6 +785,7 @@ class UltraSecureStorage: CDVPlugin {
                 throw KeychainError.status(status)
             }
 
+            try mutationGate.finish(mutation)
             sendSuccess(command)
         } catch {
             sendCaughtError(command, code: "REMOVE_FAILED", error: error)
@@ -660,14 +801,17 @@ class UltraSecureStorage: CDVPlugin {
             kSecAttrService as String: service
         ]
 
-        let status = SecItemDelete(query as CFDictionary)
-
-        guard status == errSecSuccess || status == errSecItemNotFound else {
-            sendError(command, code: "CLEAR_FAILED", message: keychainMessage(status))
-            return
+        do {
+            let mutation = service == v1Service ? try mutationGate.begin() : nil
+            let status = SecItemDelete(query as CFDictionary)
+            guard status == errSecSuccess || status == errSecItemNotFound else {
+                throw KeychainError.status(status)
+            }
+            try mutationGate.finish(mutation)
+            sendSuccess(command)
+        } catch {
+            sendCaughtError(command, code: "CLEAR_FAILED", error: error)
         }
-
-        sendSuccess(command)
     }
 
     private func hasKeychainItem(
@@ -792,11 +936,11 @@ class UltraSecureStorage: CDVPlugin {
                 return
             }
 
-            message = keychainMessage(status)
+            message = "Keychain error \(status)."
         case KeychainError.invalidData:
             message = "Stored Keychain value is not valid UTF-8 data."
         default:
-            message = error.localizedDescription
+            message = "Secure storage operation failed."
         }
 
         sendError(command, code: code, message: message)
@@ -820,12 +964,9 @@ class UltraSecureStorage: CDVPlugin {
         commandDelegate.send(result, callbackId: command.callbackId)
     }
 
-    private func keychainMessage(_ status: OSStatus) -> String {
-        if let message = SecCopyErrorMessageString(status, nil) {
-            return message as String
-        }
-
-        return "Keychain error \(status)."
+    // System texts stay native; the numeric code is enough to tell the cases apart.
+    private func biometricMessage(_ error: Error) -> String {
+        return "\((error as NSError).code): Biometric authentication failed."
     }
 
     private enum ValidationError: Error {

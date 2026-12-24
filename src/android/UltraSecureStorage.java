@@ -3,6 +3,8 @@ package com.transferchain.securestorage;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyPermanentlyInvalidatedException;
@@ -27,6 +29,11 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.function.LongSupplier;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -79,6 +86,40 @@ public class UltraSecureStorage extends CordovaPlugin {
     private volatile boolean sessionLockOnBackground = true;
     private long sessionGeneration = 0L;
 
+    // V1 READ LEASE (replay-only memo of decrypted V1 values)
+    // The only plaintext this plugin ever retains. It exists solely while the
+    // application has explicitly opened a lease (beginReadLease) around restore or
+    // sync replay, so a hardware Keystore decrypt is not repeated for every read of
+    // an unchanged value. Each entry is keyed by the V1 storage key and holds the
+    // EXACT stored envelope it was decrypted from: a write, a tampered or any other
+    // changed envelope no longer matches and is decrypted again. Plaintext is kept
+    // as a byte[] (never a String) so it can be zero-filled. All fields below are
+    // guarded by leaseLock; never take another monitor (e.g. this) while holding it.
+    private static final long LEASE_IDLE_MS = 30 * 1000L;
+    private static final long LEASE_HARD_LIMIT_MS = 15 * 60 * 1000L;
+    private static final int LEASE_MAX_ENTRIES = 16;
+
+    private static final class LeaseEntry {
+        final String envelope;
+        final byte[] plaintext;
+
+        LeaseEntry(String envelope, byte[] plaintext) {
+            this.envelope = envelope;
+            this.plaintext = plaintext;
+        }
+    }
+
+    private final Object leaseLock = new Object();
+    private final HashMap<String, LeaseEntry> leaseMemo = new HashMap<>();
+    private String leaseId = null;
+    private long leaseStartedMs = 0L;
+    private long leaseLastUseMs = 0L;
+    // Monotonic clock; a field so tests can drive the idle and hard limits.
+    private LongSupplier leaseClock = SystemClock::elapsedRealtime;
+    private Handler leaseHandler = null;
+    // Counts completed AES-GCM decrypts so tests can prove the memo avoids them.
+    private final AtomicInteger decryptCount = new AtomicInteger();
+
     @Override
     protected void pluginInitialize() {
         lockSessionInternal();
@@ -86,6 +127,8 @@ public class UltraSecureStorage extends CordovaPlugin {
 
     @Override
     public void onPause(boolean multitasking) {
+        // The lease never survives backgrounding, whatever the V3 policy says.
+        wipeReadLease();
         if (sessionLockOnBackground) {
             lockSessionInternal();
         }
@@ -93,11 +136,13 @@ public class UltraSecureStorage extends CordovaPlugin {
 
     @Override
     public void onReset() {
+        wipeReadLease();
         lockSessionInternal();
     }
 
     @Override
     public void onDestroy() {
+        wipeReadLease();
         lockSessionInternal();
     }
 
@@ -107,12 +152,6 @@ public class UltraSecureStorage extends CordovaPlugin {
     public boolean execute(String action, JSONArray args, CallbackContext callbackContext)
             throws JSONException {
 
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
-            sendError(callbackContext, "UNSUPPORTED_ANDROID_VERSION",
-                    "Android API 23 or newer is required.");
-            return true;
-        }
-
         switch (action) {
             // V1
             case "set":
@@ -120,6 +159,9 @@ public class UltraSecureStorage extends CordovaPlugin {
                 return true;
             case "get":
                 runWorker(() -> handleGet(V1_PREFS, V1_ALIAS, args, callbackContext));
+                return true;
+            case "getMany":
+                runWorker(() -> handleGetMany(args, callbackContext));
                 return true;
             case "remove":
                 runWorker(() -> handleRemove(V1_PREFS, args, callbackContext));
@@ -129,6 +171,13 @@ public class UltraSecureStorage extends CordovaPlugin {
                 return true;
             case "has":
                 runWorker(() -> handleHas(V1_PREFS, args, callbackContext));
+                return true;
+            case "beginReadLease":
+                callbackContext.success(beginReadLease());
+                return true;
+            case "endReadLease":
+                endReadLease(args.optString(0, null));
+                callbackContext.success();
                 return true;
 
             // V2
@@ -191,8 +240,10 @@ public class UltraSecureStorage extends CordovaPlugin {
     // ---------------------------------------------------------------------
 
     private void handleSet(String prefsName, String alias, JSONArray args, CallbackContext cb) {
+        NativeMutationObserver.Mutation mutation = null;
         try {
             String key = args.getString(0);
+            if (V1_PREFS.equals(prefsName)) mutation = NativeMutationObserver.begin(key);
             String value = args.getString(1);
 
             validateKey(key);
@@ -215,6 +266,9 @@ public class UltraSecureStorage extends CordovaPlugin {
                     .putString(storageKey, encrypted)
                     .commit();
 
+            // A rewritten value must never be served from the lease memo.
+            if (V1_PREFS.equals(prefsName)) invalidateReadLease(storageKey);
+
             if (!ok) {
                 sendError(cb, "WRITE_FAILED", "Encrypted value could not be persisted.");
                 return;
@@ -223,6 +277,8 @@ public class UltraSecureStorage extends CordovaPlugin {
             cb.success();
         } catch (Exception e) {
             sendException(cb, "SET_FAILED", e);
+        } finally {
+            if (mutation != null) mutation.close();
         }
     }
 
@@ -245,14 +301,119 @@ public class UltraSecureStorage extends CordovaPlugin {
         }
     }
 
+    private void handleGetMany(JSONArray args, CallbackContext cb) {
+        boolean handedOff = false;
+        try {
+            if (args.length() != 1) throw new PluginFailure("Invalid batch arguments.");
+            JSONArray keys = args.getJSONArray(0);
+            int count = keys.length();
+            if (count < 1 || count > 16) throw new PluginFailure("Invalid batch size.");
+            String[] storageKeys = new String[count];
+            String[] encrypted = new String[count];
+            HashSet<String> unique = new HashSet<>();
+            for (int i = 0; i < count; i++) {
+                Object candidate = keys.get(i);
+                if (!(candidate instanceof String)) throw new PluginFailure("Invalid batch key.");
+                String key = (String) candidate;
+                validateKey(key);
+                if (!unique.add(key)) throw new PluginFailure("Duplicate batch key.");
+                storageKeys[i] = deriveStorageKey(key);
+            }
+            SharedPreferences preferences = getPreferences(V1_PREFS);
+            for (int i = 0; i < count; i++) {
+                encrypted[i] = preferences.getString(storageKeys[i], null);
+                if (encrypted[i] == null) {
+                    sendError(cb, "NOT_FOUND", "Key does not exists!");
+                    return;
+                }
+                if (encrypted[i].length() > MAX_VALUE_BYTES * 2 + 4096)
+                    throw new PluginFailure("Invalid stored batch value.");
+            }
+            // Under an active lease, values whose stored envelope is byte-identical
+            // to the memoized one skip the Keystore; a miss decrypts as before.
+            String token = currentReadLeaseId();
+            String[] decoded = new String[count];
+            int missing = leaseLookup(token, storageKeys, encrypted, decoded);
+            if (missing == 0) {
+                JSONArray values = new JSONArray();
+                for (String value : decoded) values.put(value);
+                cb.success(values);
+                Arrays.fill(decoded, null);
+                return;
+            }
+            // Resolve once per operation, never retain a handle across batches.
+            SecretKey key = getOrCreateKey(V1_ALIAS, false);
+            handedOff = true;
+            decryptMany(storageKeys, encrypted, key, cb, token, decoded, missing);
+        } catch (Exception e) {
+            if (!handedOff) sendException(cb, "GET_FAILED", e);
+        }
+    }
+
+    // decoded arrives pre-filled for lease hits; only null positions are decrypted.
+    private void decryptMany(String[] storageKeys, String[] encrypted, SecretKey key,
+                             CallbackContext cb, String token, String[] decoded, int missing) {
+        int lanes = Math.min(5, missing);
+        AtomicInteger remaining = new AtomicInteger(lanes);
+        AtomicInteger cursor = new AtomicInteger();
+        AtomicBoolean failed = new AtomicBoolean();
+        AtomicBoolean published = new AtomicBoolean();
+        Runnable finish = () -> {
+            if (!published.compareAndSet(false, true)) return;
+            try {
+                if (failed.get()) {
+                    sendError(cb, "GET_FAILED", "Secure storage batch read failed.");
+                } else {
+                    JSONArray values = new JSONArray();
+                    for (String value : decoded) values.put(value);
+                    // PluginResult serializes JSONArray synchronously before return.
+                    cb.success(values);
+                }
+            } finally {
+                Arrays.fill(decoded, null);
+                Arrays.fill(encrypted, null);
+                Arrays.fill(storageKeys, null);
+            }
+        };
+        Runnable worker = () -> {
+            try {
+                while (!failed.get()) {
+                    int index = cursor.getAndIncrement();
+                    if (index >= storageKeys.length) break;
+                    if (decoded[index] != null) continue;
+                    decoded[index] = decryptAndMemoize(token, storageKeys[index], encrypted[index], key);
+                }
+            } catch (Exception e) {
+                failed.set(true);
+            } finally {
+                if (remaining.decrementAndGet() == 0) finish.run();
+            }
+        };
+        // Never block this parent on the shared pool: even a two-thread host must drain.
+        for (int i = 0; i < lanes; i++) {
+            try {
+                cordova.getThreadPool().execute(worker);
+            } catch (RuntimeException e) {
+                failed.set(true);
+                if (remaining.addAndGet(-(lanes - i)) == 0) finish.run();
+                break;
+            }
+        }
+    }
+
     private void handleRemove(String prefsName, JSONArray args, CallbackContext cb) {
+        NativeMutationObserver.Mutation mutation = null;
         try {
             String key = args.getString(0);
+            if (V1_PREFS.equals(prefsName)) mutation = NativeMutationObserver.begin(key);
 
             validateKey(key);
+            String storageKey = deriveStorageKey(key);
             boolean ok = getPreferences(prefsName).edit()
-                    .remove(deriveStorageKey(key))
+                    .remove(storageKey)
                     .commit();
+
+            if (V1_PREFS.equals(prefsName)) invalidateReadLease(storageKey);
 
             if (!ok) {
                 sendError(cb, "REMOVE_FAILED", "Value could not be removed.");
@@ -262,12 +423,18 @@ public class UltraSecureStorage extends CordovaPlugin {
             cb.success();
         } catch (Exception e) {
             sendException(cb, "REMOVE_FAILED", e);
+        } finally {
+            if (mutation != null) mutation.close();
         }
     }
 
     private void handleClear(String prefsName, CallbackContext cb) {
+        NativeMutationObserver.Mutation mutation = null;
         try {
+            if (V1_PREFS.equals(prefsName)) mutation = NativeMutationObserver.begin(null);
             boolean ok = getPreferences(prefsName).edit().clear().commit();
+
+            if (V1_PREFS.equals(prefsName)) wipeReadLeaseMemo();
 
             if (!ok) {
                 sendError(cb, "CLEAR_FAILED", "Secure storage could not be cleared.");
@@ -277,6 +444,8 @@ public class UltraSecureStorage extends CordovaPlugin {
             cb.success();
         } catch (Exception e) {
             sendException(cb, "CLEAR_FAILED", e);
+        } finally {
+            if (mutation != null) mutation.close();
         }
     }
 
@@ -289,6 +458,172 @@ public class UltraSecureStorage extends CordovaPlugin {
         } catch (Exception e) {
             sendException(cb, "HAS_FAILED", e);
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // V1 read lease
+    // ---------------------------------------------------------------------
+
+    // Opens a lease and returns its id. A new lease replaces (and wipes) any
+    // earlier one; the earlier holder's endReadLease then no longer matches.
+    private String beginReadLease() {
+        byte[] random = new byte[16];
+
+        secureRandom.nextBytes(random);
+
+        String id = Base64.encodeToString(
+                random,
+                Base64.NO_WRAP | Base64.URL_SAFE | Base64.NO_PADDING
+        );
+
+        synchronized (leaseLock) {
+            wipeLeaseLocked();
+            leaseId = id;
+            leaseStartedMs = leaseClock.getAsLong();
+            leaseLastUseMs = leaseStartedMs;
+        }
+
+        scheduleLeaseExpiry(LEASE_IDLE_MS);
+        return id;
+    }
+
+    // Only the current lease id ends the lease; a stale or unknown id is a no-op.
+    private void endReadLease(String id) {
+        synchronized (leaseLock) {
+            if (id != null && id.equals(leaseId)) wipeLeaseLocked();
+        }
+    }
+
+    // Unconditional wipe: lease end, pause, reset, destroy and session lock.
+    private void wipeReadLease() {
+        synchronized (leaseLock) {
+            wipeLeaseLocked();
+        }
+    }
+
+    // Wipes entries but keeps a lease open (V1 clear); later reads simply decrypt.
+    private void wipeReadLeaseMemo() {
+        synchronized (leaseLock) {
+            wipeMemoLocked();
+        }
+    }
+
+    private void invalidateReadLease(String storageKey) {
+        synchronized (leaseLock) {
+            LeaseEntry entry = leaseMemo.remove(storageKey);
+
+            if (entry != null) Arrays.fill(entry.plaintext, (byte) 0);
+        }
+    }
+
+    private void wipeLeaseLocked() {
+        leaseId = null;
+        leaseStartedMs = 0L;
+        leaseLastUseMs = 0L;
+        wipeMemoLocked();
+    }
+
+    private void wipeMemoLocked() {
+        for (LeaseEntry entry : leaseMemo.values()) Arrays.fill(entry.plaintext, (byte) 0);
+        leaseMemo.clear();
+    }
+
+    // Applies the idle and hard limits; returns true while the lease is usable.
+    private boolean leaseActiveLocked() {
+        if (leaseId == null) return false;
+
+        long now = leaseClock.getAsLong();
+
+        if (now - leaseLastUseMs >= LEASE_IDLE_MS || now - leaseStartedMs >= LEASE_HARD_LIMIT_MS) {
+            wipeLeaseLocked();
+            return false;
+        }
+
+        return true;
+    }
+
+    private String currentReadLeaseId() {
+        synchronized (leaseLock) {
+            return leaseActiveLocked() ? leaseId : null;
+        }
+    }
+
+    // Fills decoded[] for envelopes identical to the memoized ones and returns the
+    // number of positions still to decrypt. A hit counts as lease activity.
+    private int leaseLookup(String token, String[] storageKeys, String[] encrypted, String[] decoded) {
+        int missing = storageKeys.length;
+
+        if (token == null) return missing;
+
+        synchronized (leaseLock) {
+            if (!leaseActiveLocked() || !token.equals(leaseId)) return missing;
+
+            for (int i = 0; i < storageKeys.length; i++) {
+                LeaseEntry entry = leaseMemo.get(storageKeys[i]);
+
+                if (entry != null && entry.envelope.equals(encrypted[i])) {
+                    decoded[i] = new String(entry.plaintext, StandardCharsets.UTF_8);
+                    missing--;
+                }
+            }
+
+            leaseLastUseMs = leaseClock.getAsLong();
+        }
+
+        return missing;
+    }
+
+    // Decrypts through the Keystore and, while the lease that was current when the
+    // batch started is still open, remembers the plaintext bytes for that envelope.
+    private String decryptAndMemoize(String token, String storageKey, String envelope,
+                                     SecretKey key) throws Exception {
+        byte[] plaintext = decryptBytes(V1_ALIAS, storageKey, envelope, false, key);
+
+        try {
+            if (token != null) {
+                synchronized (leaseLock) {
+                    boolean room = leaseMemo.size() < LEASE_MAX_ENTRIES || leaseMemo.containsKey(storageKey);
+
+                    if (room && leaseActiveLocked() && token.equals(leaseId)) {
+                        LeaseEntry previous = leaseMemo.put(storageKey, new LeaseEntry(envelope, plaintext.clone()));
+
+                        if (previous != null) Arrays.fill(previous.plaintext, (byte) 0);
+                        leaseLastUseMs = leaseClock.getAsLong();
+                    }
+                }
+            }
+
+            return new String(plaintext, StandardCharsets.UTF_8);
+        } finally {
+            Arrays.fill(plaintext, (byte) 0);
+        }
+    }
+
+    // A main-thread timer wipes an abandoned lease even when no read arrives; it
+    // re-arms itself until the lease is gone. Reads also enforce the limits lazily.
+    private void scheduleLeaseExpiry(long delayMs) {
+        synchronized (leaseLock) {
+            if (leaseHandler == null) leaseHandler = new Handler(Looper.getMainLooper());
+            leaseHandler.removeCallbacksAndMessages(null);
+            leaseHandler.postDelayed(this::expireReadLease, delayMs);
+        }
+    }
+
+    private void expireReadLease() {
+        long delay = -1L;
+
+        synchronized (leaseLock) {
+            if (leaseActiveLocked()) {
+                long now = leaseClock.getAsLong();
+
+                delay = Math.max(1L, Math.min(
+                        LEASE_IDLE_MS - (now - leaseLastUseMs),
+                        LEASE_HARD_LIMIT_MS - (now - leaseStartedMs)
+                ));
+            }
+        }
+
+        if (delay > 0L) scheduleLeaseExpiry(delay);
     }
 
     // ---------------------------------------------------------------------
@@ -357,9 +692,7 @@ public class UltraSecureStorage extends CordovaPlugin {
 
             showBiometricPrompt(prompt, cipher, cb, authenticatedCipher -> {
                 try {
-                    byte[] ciphertext = authenticatedCipher.doFinal(
-                            value.getBytes(StandardCharsets.UTF_8)
-                    );
+                    byte[] ciphertext = encryptText(authenticatedCipher, value);
 
                     // PERSISTENT ENVELOPE VS CORDOVA BINARY TRANSPORT
                     // Base64 stores IV/ciphertext inside a string-backed JSON preference record;
@@ -417,7 +750,7 @@ public class UltraSecureStorage extends CordovaPlugin {
             JSONObject payload = new JSONObject(encrypted);
 
             if (payload.getInt("v") != 2) {
-                throw new IllegalStateException("Unsupported biometric payload version.");
+                throw new PluginFailure("Unsupported biometric payload version.");
             }
 
             byte[] iv = Base64.decode(payload.getString("iv"), Base64.NO_WRAP);
@@ -434,7 +767,11 @@ public class UltraSecureStorage extends CordovaPlugin {
                 try {
                     byte[] plaintext = authenticatedCipher.doFinal(ciphertext);
 
-                    cb.success(new String(plaintext, StandardCharsets.UTF_8));
+                    try {
+                        cb.success(new String(plaintext, StandardCharsets.UTF_8));
+                    } finally {
+                        Arrays.fill(plaintext, (byte) 0);
+                    }
                 } catch (Exception e) {
                     sendException(cb, "BIOMETRIC_GET_FAILED", e);
                 }
@@ -452,7 +789,7 @@ public class UltraSecureStorage extends CordovaPlugin {
         );
 
         if (status != BiometricManager.BIOMETRIC_SUCCESS) {
-            throw new IllegalStateException(
+            throw new PluginFailure(
                     "Strong biometric authentication is unavailable. Code: " + status
             );
         }
@@ -518,7 +855,7 @@ public class UltraSecureStorage extends CordovaPlugin {
                                     int errorCode, @NonNull CharSequence errString) {
                                 biometricBusy.set(false);
                                 sendError(cb, "BIOMETRIC_AUTH_ERROR",
-                                        errorCode + ": " + errString);
+                                        errorCode + ": Biometric authentication failed.");
                             }
 
                             @Override
@@ -711,6 +1048,7 @@ public class UltraSecureStorage extends CordovaPlugin {
     }
 
     private synchronized void lockSessionInternal() {
+        wipeReadLease();
         sessionGeneration++;
         sessionUnlocked = false;
         sessionLastActivityElapsedMs = 0L;
@@ -753,7 +1091,7 @@ public class UltraSecureStorage extends CordovaPlugin {
         cipher.init(Cipher.ENCRYPT_MODE, secretKey, secureRandom);
         cipher.updateAAD(storageKey.getBytes(StandardCharsets.UTF_8));
 
-        byte[] ciphertext = cipher.doFinal(plaintext.getBytes(StandardCharsets.UTF_8));
+        byte[] ciphertext = encryptText(cipher, plaintext);
 
         JSONObject payload = new JSONObject();
 
@@ -765,10 +1103,38 @@ public class UltraSecureStorage extends CordovaPlugin {
 
     private String decrypt(String alias, String storageKey, String encrypted, boolean authRequired)
             throws Exception {
+        return decrypt(alias, storageKey, encrypted, authRequired, null);
+    }
+
+    // The String stays until garbage collection; its byte copy does not have to.
+    private static byte[] encryptText(Cipher cipher, String value) throws Exception {
+        byte[] plaintext = value.getBytes(StandardCharsets.UTF_8);
+
+        try {
+            return cipher.doFinal(plaintext);
+        } finally {
+            Arrays.fill(plaintext, (byte) 0);
+        }
+    }
+
+    private String decrypt(String alias, String storageKey, String encrypted, boolean authRequired,
+                           SecretKey selectedKey) throws Exception {
+        byte[] plaintext = decryptBytes(alias, storageKey, encrypted, authRequired, selectedKey);
+
+        try {
+            return new String(plaintext, StandardCharsets.UTF_8);
+        } finally {
+            Arrays.fill(plaintext, (byte) 0);
+        }
+    }
+
+    // The caller owns the returned bytes and must zero them.
+    private byte[] decryptBytes(String alias, String storageKey, String encrypted, boolean authRequired,
+                                SecretKey selectedKey) throws Exception {
         JSONObject payload = new JSONObject(encrypted);
 
         if (payload.getInt("v") != 1) {
-            throw new IllegalStateException("Unsupported secure storage payload version.");
+            throw new PluginFailure("Unsupported secure storage payload version.");
         }
 
         byte[] iv = Base64.decode(payload.getString("iv"), Base64.NO_WRAP);
@@ -776,11 +1142,22 @@ public class UltraSecureStorage extends CordovaPlugin {
 
         Cipher cipher = Cipher.getInstance(CIPHER_TRANSFORMATION);
 
-        cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(alias, authRequired),
+        cipher.init(Cipher.DECRYPT_MODE,
+                selectedKey != null ? selectedKey : getOrCreateKey(alias, authRequired),
                 new GCMParameterSpec(GCM_TAG_LENGTH_BITS, iv));
         cipher.updateAAD(storageKey.getBytes(StandardCharsets.UTF_8));
-
-        return new String(cipher.doFinal(ciphertext), StandardCharsets.UTF_8);
+        byte[] plaintext = null;
+        boolean complete = false;
+        try {
+            plaintext = cipher.doFinal(ciphertext);
+            decryptCount.incrementAndGet();
+            if (plaintext.length > MAX_VALUE_BYTES)
+                throw new PluginFailure("Stored value exceeds maximum supported length.");
+            complete = true;
+            return plaintext;
+        } finally {
+            if (!complete && plaintext != null) Arrays.fill(plaintext, (byte) 0);
+        }
     }
 
     // Synchronize competing key creation for an alias. Keys remain in Keystore;
@@ -831,7 +1208,7 @@ public class UltraSecureStorage extends CordovaPlugin {
         SecretKey key = (SecretKey) keyStore.getKey(alias, null);
 
         if (key == null) {
-            throw new IllegalStateException("Android Keystore key is unavailable: " + alias);
+            throw new PluginFailure("Android Keystore key is unavailable.");
         }
 
         return key;
@@ -856,23 +1233,25 @@ public class UltraSecureStorage extends CordovaPlugin {
 
     private void validateKey(String key) {
         if (key == null || key.length() == 0) {
-            throw new IllegalArgumentException("Key must be a non-empty string.");
+            throw new PluginFailure("Key must be a non-empty string.");
         }
 
         if (key.length() > MAX_KEY_LENGTH) {
-            throw new IllegalArgumentException("Key exceeds maximum supported length.");
+            throw new PluginFailure("Key exceeds maximum supported length.");
         }
     }
 
     private void validateValue(String value) {
         if (value == null) {
-            throw new IllegalArgumentException("Value must not be null.");
+            throw new PluginFailure("Value must not be null.");
         }
 
-        int bytes = value.getBytes(StandardCharsets.UTF_8).length;
+        byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
 
-        if (bytes > MAX_VALUE_BYTES) {
-            throw new IllegalArgumentException("Value exceeds 64 KiB secure storage limit.");
+        Arrays.fill(bytes, (byte) 0);
+
+        if (bytes.length > MAX_VALUE_BYTES) {
+            throw new PluginFailure("Value exceeds 64 KiB secure storage limit.");
         }
     }
 
@@ -884,14 +1263,15 @@ public class UltraSecureStorage extends CordovaPlugin {
         cb.sendPluginResult(new PluginResult(PluginResult.Status.OK, value));
     }
 
+    // Provider and system messages can name keys, aliases or paths. Only text written
+    // in this class may reach JavaScript.
     private void sendException(CallbackContext cb, String code, Exception e) {
-        String message = e.getMessage();
+        sendError(cb, code, e instanceof PluginFailure
+                ? e.getMessage() : "Secure storage operation failed.");
+    }
 
-        if (message == null || message.length() == 0) {
-            message = e.getClass().getSimpleName();
-        }
-
-        sendError(cb, code, message);
+    private static final class PluginFailure extends RuntimeException {
+        PluginFailure(String message) { super(message); }
     }
 
     private void sendError(CallbackContext cb, String code, String message) {
