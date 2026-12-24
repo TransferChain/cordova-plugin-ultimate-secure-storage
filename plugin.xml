@@ -2,7 +2,7 @@
 <plugin xmlns="http://apache.org/cordova/ns/plugins/1.0"
         xmlns:android="http://schemas.android.com/apk/res/android"
         id="cordova-plugin-ultimate-secure-storage"
-        version="4.0.0">
+        version="4.1.0">
 
     <name>UltraSecureStorage</name>
     <description>TransferChain secure storage with Keychain/Keystore, biometric protection, and native session locking.</description>
@@ -25,6 +25,8 @@
         <source-file
             src="src/android/UltraSecureStorage.java"
             target-dir="src/com/transferchain/securestorage" />
+
+        <source-file src="src/android/NativeMutationObserver.java" target-dir="src/com/transferchain/securestorage" />
 
         <framework src="androidx.biometric:biometric:1.1.0" />
     </platform>

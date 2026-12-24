@@ -11,7 +11,7 @@ storage policies/namespaces, not package release versions.
 
 | Policy       | Methods                                                                                                                     |
 | ------------ | --------------------------------------------------------------------------------------------------------------------------- |
-| V1           | set, get, has, remove, clear                                                                                                |
+| V1           | set, get, getMany, has, remove, clear                                                                                       |
 | V2 biometric | setBiometric, getBiometric, hasBiometric, removeBiometric, clearBiometric                                                   |
 | V3 session   | configureSession, unlockSession, lockSession, sessionState, setSession, getSession, hasSession, removeSession, clearSession |
 | Capability   | biometricStatus                                                                                                             |
@@ -45,9 +45,23 @@ platform setup, key constraints and lifecycle behavior.
 
 ## Errors and lifecycle
 
-Handle rejected promises or failure callbacks explicitly. Do not substitute
+`code` is the contract. `message` is a fixed text of the plugin and never contains the
+text of the system or crypto provider; biometric and Keychain failures add the numeric
+system code. Handle rejected promises or failure callbacks explicitly. Do not substitute
 plaintext, predictable keys or weaker algorithms after failure. Keep caller
 buffers valid until async work completes, and wipe only buffers you own.
 
 [Developer guide](../DEVELOPMENT.md) · [Security policy](../SECURITY.md) ·
 [README](../README.md)
+
+## Bounded V1 batch reads
+
+`getMany(keys)` reads 1–16 distinct nonempty keys, returning a complete
+`string[]` in input order. Keys retain the native 1024-unit bound; values retain
+64 KiB UTF-8. Empty strings are valid. Any missing item rejects with
+`NOT_FOUND`; malformed inputs/results and other read failures reject with
+`GET_FAILED` (JS argument validation can throw TypeError synchronously).
+Unsupported native methods reject without fallback; V2/V3 have no batch API.
+No partial results are returned, and there is no cross-store atomicity promise.
+See [implementation and ownership](../DEVELOPMENT.md#bounded-v1-batch-reads)
+and [validation limits](TESTING.md#bounded-v1-batch-reads).

@@ -68,10 +68,141 @@ public class SecureStoragePluginTest {
         assertFalse(error.getString("message").isEmpty());
     }
 
+    private String message(CordovaPlugin plugin, String action, JSONArray args) throws Exception {
+        PluginResult result = call(plugin, action, args);
+        assertEquals(PluginResult.Status.ERROR.ordinal(), result.getStatus());
+        return new JSONObject(result.getMessage()).getString("message");
+    }
+
     private static String uniqueKey() { return "native-test-" + UUID.randomUUID(); }
     private static boolean flag(PluginResult result) { return Boolean.parseBoolean(result.getMessage()); }
     private static String text(PluginResult result) throws Exception {
         return new JSONArray("[" + result.getMessage() + "]").getString(0);
+    }
+
+    @Test public void v1BatchOrderMissingMalformedAndTamper() throws Exception {
+        UltraSecureStorage plugin = new UltraSecureStorage();
+        String first = uniqueKey(), second = uniqueKey(), absent = uniqueKey();
+        try {
+            ok(plugin, "set", new JSONArray().put(first).put(""));
+            ok(plugin, "set", new JSONArray().put(second).put("synthetic-second"));
+            JSONArray keys = new JSONArray().put(second).put(first);
+            JSONArray values = new JSONArray(ok(plugin, "getMany", new JSONArray().put(keys)).getMessage());
+            assertEquals("synthetic-second", values.getString(0));
+            assertEquals("", values.getString(1));
+            for (JSONArray missing : new JSONArray[] {
+                    new JSONArray().put(absent).put(first),
+                    new JSONArray().put(first).put(absent) })
+                rejects(plugin, "getMany", new JSONArray().put(missing), "NOT_FOUND");
+            JSONArray oversized = new JSONArray();
+            for (int i = 0; i < 17; i++) oversized.put("key-" + i);
+            for (JSONArray malformed : new JSONArray[] {
+                    new JSONArray(), new JSONArray().put(first).put(first),
+                    new JSONArray().put(7), new JSONArray().put(JSONObject.NULL),
+                    new JSONArray().put(""), oversized })
+                rejects(plugin, "getMany", new JSONArray().put(malformed), "GET_FAILED");
+            rejects(plugin, "getMany", new JSONArray().put("wrong type"), "GET_FAILED");
+            rejects(plugin, "getMany", new JSONArray().put(keys).put("extra"), "GET_FAILED");
+
+            java.lang.reflect.Field field = UltraSecureStorage.class.getDeclaredField("V1_PREFS");
+            field.setAccessible(true);
+            java.lang.reflect.Method derive = UltraSecureStorage.class.getDeclaredMethod("deriveStorageKey", String.class);
+            derive.setAccessible(true);
+            android.content.SharedPreferences prefs = cordova.getContext().getSharedPreferences((String) field.get(null), Context.MODE_PRIVATE);
+            String firstID = (String) derive.invoke(plugin, first);
+            String secondID = (String) derive.invoke(plugin, second);
+            String original = prefs.getString(firstID, null);
+            String swapped = prefs.getString(secondID, null);
+            try {
+                assertTrue(prefs.edit().putString(firstID, swapped).commit());
+                rejects(plugin, "getMany", new JSONArray().put(keys), "GET_FAILED");
+                assertTrue(prefs.edit().putString(firstID, "{invalid").commit());
+                rejects(plugin, "getMany", new JSONArray().put(keys), "GET_FAILED");
+                // Neither the parser nor the crypto provider text may reach JavaScript.
+                for (String broken : new String[] { "{invalid", swapped }) {
+                    assertTrue(prefs.edit().putString(firstID, broken).commit());
+                    assertEquals("Secure storage operation failed.",
+                            message(plugin, "get", new JSONArray().put(first)));
+                }
+            } finally {
+                assertTrue(prefs.edit().putString(firstID, original).commit());
+            }
+            assertEquals(2, new JSONArray(ok(plugin, "getMany", new JSONArray().put(keys)).getMessage()).length());
+        } finally {
+            ok(plugin, "remove", new JSONArray().put(first));
+            ok(plugin, "remove", new JSONArray().put(second));
+            plugin.onDestroy();
+        }
+    }
+
+    @Test public void v1BatchDrainsPartialSubmissionRejection() throws Exception {
+        CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicBoolean reject = new java.util.concurrent.atomic.AtomicBoolean();
+        java.util.concurrent.atomic.AtomicInteger submitted = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.ThreadPoolExecutor limited = new java.util.concurrent.ThreadPoolExecutor(
+                2, 2, 0, TimeUnit.MILLISECONDS, new java.util.concurrent.LinkedBlockingQueue<>()) {
+            @Override public void execute(Runnable task) {
+                if (!reject.get()) { super.execute(task); return; }
+                int index = submitted.getAndIncrement();
+                if (index == 2) throw new java.util.concurrent.RejectedExecutionException();
+                if (index == 1) {
+                    super.execute(() -> {
+                        entered.countDown();
+                        try { release.await(5, TimeUnit.SECONDS); }
+                        catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                        task.run();
+                    });
+                } else super.execute(task);
+            }
+        };
+        UltraSecureStorage plugin = new UltraSecureStorage();
+        String first = uniqueKey(), second = uniqueKey();
+        TestCordova[] host = new TestCordova[1];
+        InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> host[0] = new TestCordova(limited));
+        plugin.privateInitialize("test", host[0], null, new CordovaPreferences());
+        try {
+            ok(plugin, "set", new JSONArray().put(first).put("synthetic-first"));
+            ok(plugin, "set", new JSONArray().put(second).put("synthetic-second"));
+            Capture callback = new Capture();
+            reject.set(true);
+            plugin.execute("getMany", new JSONArray().put(new JSONArray().put(first).put(second)), callback);
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            assertFalse("Callback escaped before accepted worker drained", callback.done.await(100, TimeUnit.MILLISECONDS));
+            release.countDown();
+            assertTrue(callback.done.await(5, TimeUnit.SECONDS));
+            assertEquals(1, callback.count);
+            assertEquals("GET_FAILED", new JSONObject(callback.result.getMessage()).getString("code"));
+            reject.set(false);
+            assertEquals(2, new JSONArray(ok(plugin, "getMany", new JSONArray().put(new JSONArray().put(first).put(second))).getMessage()).length());
+        } finally {
+            reject.set(false); release.countDown();
+            ok(plugin, "remove", new JSONArray().put(first));
+            ok(plugin, "remove", new JSONArray().put(second));
+            plugin.onDestroy(); limited.shutdown();
+            assertTrue(limited.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test public void v1BatchCompletesWithOneThreadAndPreservesMaximumBatchOrder() throws Exception {
+        ExecutorService single = Executors.newSingleThreadExecutor();
+        TestCordova[] host = new TestCordova[1];
+        InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> host[0] = new TestCordova(single));
+        UltraSecureStorage plugin = new UltraSecureStorage();
+        plugin.privateInitialize("test", host[0], null, new CordovaPreferences());
+        JSONArray keys = new JSONArray();
+        try {
+            for (int i = 0; i < 16; i++) {
+                String key = uniqueKey(); keys.put(key);
+                ok(plugin, "set", new JSONArray().put(key).put("synthetic-" + i));
+            }
+            JSONArray values = new JSONArray(ok(plugin, "getMany", new JSONArray().put(keys)).getMessage());
+            assertEquals(16, values.length());
+            for (int i = 0; i < 16; i++) assertEquals("synthetic-" + i, values.getString(i));
+        } finally {
+            for (int i = 0; i < keys.length(); i++) ok(plugin, "remove", new JSONArray().put(keys.getString(i)));
+            plugin.onDestroy(); single.shutdown();
+            assertTrue(single.awaitTermination(10, TimeUnit.SECONDS));
+        }
     }
 
     @Test public void v1RoundtripOverwriteMissingAndNamespaceIsolation() throws Exception {
@@ -91,6 +222,218 @@ public class SecureStoragePluginTest {
         } finally { ok(plugin, "remove", new JSONArray().put(key)); plugin.onDestroy(); }
     }
 
+    // ---- V1 read lease (private state is reached by reflection, like V1_PREFS above) ----
+
+    private static Object leaseField(UltraSecureStorage plugin, String name) throws Exception {
+        java.lang.reflect.Field field = UltraSecureStorage.class.getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(plugin);
+    }
+
+    private static int decrypts(UltraSecureStorage plugin) throws Exception {
+        return ((java.util.concurrent.atomic.AtomicInteger) leaseField(plugin, "decryptCount")).get();
+    }
+
+    private static int memoSize(UltraSecureStorage plugin) throws Exception {
+        return ((java.util.Map<?, ?>) leaseField(plugin, "leaseMemo")).size();
+    }
+
+    // Replaces the lease clock so idle and hard limits are deterministic.
+    private static void useClock(UltraSecureStorage plugin, java.util.function.LongSupplier clock) throws Exception {
+        java.lang.reflect.Field field = UltraSecureStorage.class.getDeclaredField("leaseClock");
+        field.setAccessible(true);
+        field.set(plugin, clock);
+    }
+
+    private String beginLease(UltraSecureStorage plugin) throws Exception {
+        return text(ok(plugin, "beginReadLease", new JSONArray()));
+    }
+
+    private JSONArray batch(UltraSecureStorage plugin, JSONArray keys) throws Exception {
+        return new JSONArray(ok(plugin, "getMany", new JSONArray().put(keys)).getMessage());
+    }
+
+    @Test public void leaseServesUnchangedValuesWithoutKeystoreAndMissesChangedOnes() throws Exception {
+        UltraSecureStorage plugin = new UltraSecureStorage();
+        String first = uniqueKey(), second = uniqueKey();
+        JSONArray keys = new JSONArray().put(first).put(second);
+        try {
+            ok(plugin, "set", new JSONArray().put(first).put("synthetic-one"));
+            ok(plugin, "set", new JSONArray().put(second).put("synthetic-two"));
+
+            // Without a lease every read decrypts every value, exactly as before.
+            int base = decrypts(plugin);
+            batch(plugin, keys);
+            batch(plugin, keys);
+            assertEquals(base + 4, decrypts(plugin));
+            assertEquals(0, memoSize(plugin));
+
+            // Under a lease the second read of unchanged ciphertext decrypts nothing.
+            beginLease(plugin);
+            base = decrypts(plugin);
+            assertEquals("synthetic-one", batch(plugin, keys).getString(0));
+            assertEquals(base + 2, decrypts(plugin));
+            JSONArray again = batch(plugin, keys);
+            assertEquals("synthetic-one", again.getString(0));
+            assertEquals("synthetic-two", again.getString(1));
+            assertEquals(base + 2, decrypts(plugin));
+
+            // A write changes the stored ciphertext: that value misses, the other hits.
+            ok(plugin, "set", new JSONArray().put(first).put("synthetic-changed"));
+            JSONArray changed = batch(plugin, keys);
+            assertEquals("synthetic-changed", changed.getString(0));
+            assertEquals("synthetic-two", changed.getString(1));
+            assertEquals(base + 3, decrypts(plugin));
+
+            // Deleted values keep the former NOT_FOUND result.
+            ok(plugin, "remove", new JSONArray().put(second));
+            rejects(plugin, "getMany", new JSONArray().put(keys), "NOT_FOUND");
+        } finally {
+            ok(plugin, "remove", new JSONArray().put(first));
+            ok(plugin, "remove", new JSONArray().put(second));
+            plugin.onDestroy();
+        }
+    }
+
+    @Test public void leaseNeverServesAnEnvelopeThatDiffersFromTheMemoizedOne() throws Exception {
+        UltraSecureStorage plugin = new UltraSecureStorage();
+        String first = uniqueKey(), second = uniqueKey();
+        JSONArray keys = new JSONArray().put(first).put(second);
+        try {
+            ok(plugin, "set", new JSONArray().put(first).put("synthetic-one"));
+            ok(plugin, "set", new JSONArray().put(second).put("synthetic-two"));
+            beginLease(plugin);
+            batch(plugin, keys);
+
+            java.lang.reflect.Field field = UltraSecureStorage.class.getDeclaredField("V1_PREFS");
+            field.setAccessible(true);
+            java.lang.reflect.Method derive = UltraSecureStorage.class.getDeclaredMethod("deriveStorageKey", String.class);
+            derive.setAccessible(true);
+            android.content.SharedPreferences prefs = cordova.getContext().getSharedPreferences((String) field.get(null), Context.MODE_PRIVATE);
+            String firstID = (String) derive.invoke(plugin, first);
+            String original = prefs.getString(firstID, null);
+            try {
+                // A swapped (wrong AAD) or damaged envelope is a different ciphertext: it
+                // must reach the Keystore and fail, not be answered from the memo.
+                assertTrue(prefs.edit().putString(firstID, prefs.getString((String) derive.invoke(plugin, second), null)).commit());
+                rejects(plugin, "getMany", new JSONArray().put(keys), "GET_FAILED");
+                assertTrue(prefs.edit().putString(firstID, "{invalid").commit());
+                rejects(plugin, "getMany", new JSONArray().put(keys), "GET_FAILED");
+            } finally {
+                assertTrue(prefs.edit().putString(firstID, original).commit());
+            }
+        } finally {
+            ok(plugin, "remove", new JSONArray().put(first));
+            ok(plugin, "remove", new JSONArray().put(second));
+            plugin.onDestroy();
+        }
+    }
+
+    @Test public void leaseEndPauseResetDestroyAndClearWipeTheMemo() throws Exception {
+        for (String trigger : new String[] {"end", "pause", "reset", "destroy", "clear", "lock"}) {
+            UltraSecureStorage plugin = new UltraSecureStorage();
+            String key = uniqueKey();
+            JSONArray keys = new JSONArray().put(key);
+            try {
+                ok(plugin, "set", new JSONArray().put(key).put("synthetic-" + trigger));
+                String id = beginLease(plugin);
+                batch(plugin, keys);
+                assertEquals(trigger, 1, memoSize(plugin));
+
+                switch (trigger) {
+                    case "end": ok(plugin, "endReadLease", new JSONArray().put(id)); break;
+                    case "pause": plugin.onPause(false); break;
+                    case "reset": plugin.onReset(); break;
+                    case "destroy": plugin.onDestroy(); break;
+                    case "lock": ok(plugin, "lockSession", new JSONArray()); break;
+                    default: ok(plugin, "clear", new JSONArray()); break;
+                }
+
+                assertEquals(trigger, 0, memoSize(plugin));
+                if (!trigger.equals("clear")) {
+                    // The lease is over: the next read decrypts again (and does not memoize).
+                    int base = decrypts(plugin);
+                    batch(plugin, keys);
+                    assertEquals(trigger, base + 1, decrypts(plugin));
+                    assertEquals(trigger, 0, memoSize(plugin));
+                }
+            } finally {
+                ok(plugin, "remove", new JSONArray().put(key));
+                plugin.onDestroy();
+            }
+        }
+    }
+
+    @Test public void leaseIdleAndHardLimitsWipeTheMemoWithAnInjectedClock() throws Exception {
+        UltraSecureStorage plugin = new UltraSecureStorage();
+        String key = uniqueKey();
+        JSONArray keys = new JSONArray().put(key);
+        long[] now = {1000L};
+        useClock(plugin, () -> now[0]);
+        java.lang.reflect.Method expire = UltraSecureStorage.class.getDeclaredMethod("expireReadLease");
+        expire.setAccessible(true);
+        try {
+            ok(plugin, "set", new JSONArray().put(key).put("synthetic-limits"));
+
+            // Idle: 30 s without use. Just below keeps the memo; the limit wipes it.
+            beginLease(plugin);
+            batch(plugin, keys);
+            now[0] += 29_999L;
+            int base = decrypts(plugin);
+            batch(plugin, keys);
+            assertEquals(base, decrypts(plugin));
+            now[0] += 30_000L;
+            batch(plugin, keys);
+            assertEquals(base + 1, decrypts(plugin));
+            assertEquals(0, memoSize(plugin));
+
+            // The timer callback wipes an abandoned lease without any read.
+            beginLease(plugin);
+            batch(plugin, keys);
+            now[0] += 30_000L;
+            expire.invoke(plugin);
+            assertEquals(0, memoSize(plugin));
+
+            // Hard limit: continuous use cannot keep one lease past 15 minutes.
+            beginLease(plugin);
+            batch(plugin, keys);
+            for (int i = 0; i < 44; i++) {
+                now[0] += 20_000L;
+                batch(plugin, keys);
+            }
+            assertEquals(1, memoSize(plugin));
+            now[0] += 20_000L;
+            base = decrypts(plugin);
+            batch(plugin, keys);
+            assertEquals(base + 1, decrypts(plugin));
+            assertEquals(0, memoSize(plugin));
+        } finally {
+            ok(plugin, "remove", new JSONArray().put(key));
+            plugin.onDestroy();
+        }
+    }
+
+    @Test public void staleLeaseIdCannotEndANewerLease() throws Exception {
+        UltraSecureStorage plugin = new UltraSecureStorage();
+        String key = uniqueKey();
+        JSONArray keys = new JSONArray().put(key);
+        try {
+            ok(plugin, "set", new JSONArray().put(key).put("synthetic-stale"));
+            String older = beginLease(plugin);
+            String newer = beginLease(plugin);
+            assertNotEquals(older, newer);
+            batch(plugin, keys);
+            ok(plugin, "endReadLease", new JSONArray().put(older));
+            ok(plugin, "endReadLease", new JSONArray().put("unknown"));
+            assertEquals(1, memoSize(plugin));
+            ok(plugin, "endReadLease", new JSONArray().put(newer));
+            assertEquals(0, memoSize(plugin));
+        } finally {
+            ok(plugin, "remove", new JSONArray().put(key));
+            plugin.onDestroy();
+        }
+    }
+
     @Test public void v2MissingAndInvalidInputsNeverNeedBiometricPrompt() throws Exception {
         UltraSecureStorage plugin = new UltraSecureStorage();
         String key = uniqueKey();
@@ -108,6 +451,8 @@ public class SecureStoragePluginTest {
                     new JSONObject(missing.getMessage()).getString("message"));
             }
             rejects(plugin, "setBiometric", new JSONArray().put("").put("synthetic"), "BIOMETRIC_SET_FAILED");
+            assertEquals("Key must be a non-empty string.",
+                    message(plugin, "setBiometric", new JSONArray().put("").put("synthetic")));
         } finally { ok(plugin, "removeBiometric", new JSONArray().put(key)); plugin.onDestroy(); }
     }
 

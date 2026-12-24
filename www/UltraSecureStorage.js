@@ -109,6 +109,77 @@ module.exports = {
     })
   },
 
+  getMany: function (keys) {
+    if (!Array.isArray(keys) || keys.length < 1 || keys.length > 16) {
+      throw new TypeError('getMany requires 1 to 16 distinct keys.')
+    }
+
+    for (var index = 0; index < keys.length; index++) {
+      validateKey(keys[index])
+      if (keys[index].length > 1024) {
+        throw new TypeError('getMany key exceeds maximum supported length.')
+      }
+    }
+
+    if (new Set(keys).size !== keys.length) {
+      throw new TypeError('getMany keys must be distinct.')
+    }
+
+    var selected = keys.slice()
+
+    return call('getMany', [selected]).then(function (values) {
+      var valid = Array.isArray(values) && values.length === selected.length
+
+      if (valid) {
+        for (var index = 0; index < values.length; index++) {
+          if (typeof values[index] !== 'string') valid = false
+        }
+      }
+
+      if (!valid) {
+        if (Array.isArray(values)) values.fill(undefined)
+
+        return Promise.reject(
+          Object.assign(new Error('Invalid secure storage batch result.'), {
+            code: 'GET_FAILED'
+          })
+        )
+      }
+
+      return values
+    })
+  },
+
+  // V1 read lease: while open, getMany may serve unchanged values from a native
+  // memo instead of repeating a Keystore decrypt. Application code opens it only
+  // around restore/sync replay and must end it in a finally block; native also
+  // wipes it on idle, hard limit, pause, reset and destroy. The id is opaque.
+  // Both platforms must implement both actions: a missing native action never
+  // calls back, so the promise would hang. Android returns a lease id; iOS has
+  // no memo and answers an explicit no-op (OK, no id), which resolves to null
+  // meaning "no lease", so the later end is never needed.
+  beginReadLease: function () {
+    return call('beginReadLease', []).then(function (id) {
+      if (id === null || typeof id === 'undefined') return null
+
+      if (typeof id !== 'string' || id.length === 0) {
+        return Promise.reject(new Error('Invalid read lease id.'))
+      }
+
+      return id
+    })
+  },
+
+  endReadLease: function (id) {
+    if (typeof id !== 'string' || id.length === 0) {
+      throw new TypeError(
+        'UltraSecureStorage lease id must be a non-empty string.'
+      )
+    }
+
+    return call('endReadLease', [id]).then(function () {})
+  },
+
   remove: function (key) {
     validateKey(key)
     return call('remove', [key]).then(function () {})
